@@ -136,6 +136,20 @@ class LanStoreTests(unittest.TestCase):
     def make_run(self, room, request_id="request-1", text="hello", attachments=None):
         return self.store.create_run(room["owner_id"], room["id"], text, attachments or [], request_id)
 
+    def test_model_catalog_is_minimized_replaced_and_persisted(self):
+        first = [{"slug": "model-b", "display_name": "Model B"},
+                 {"slug": "model-a", "display_name": "Model A"}]
+        self.assertEqual(self.store.save_model_catalog(first, fetched_at=12.5),
+                         {"models": first, "fetched_at": 12.5})
+        self.assertEqual(self.store.get_model_catalog(), {"models": first, "fetched_at": 12.5})
+        second = [{"slug": "new", "display_name": "New"}]
+        self.store.save_model_catalog(second, fetched_at=13)
+        self.assertEqual(self.store.get_model_catalog()["models"], second)
+        with self.assertRaises(ValueError):
+            self.store.save_model_catalog([{"slug": "new", "display_name": "Duplicate"},
+                                           {"slug": "new", "display_name": "Duplicate"}])
+        self.assertEqual(self.store.get_model_catalog()["models"], second)
+
     def test_failed_message_carries_status_beyond_recent_run_window(self):
         self.approve()
         room = self.room()

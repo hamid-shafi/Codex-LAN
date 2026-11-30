@@ -21,7 +21,9 @@ from pathlib import Path
 
 from .activity import ActivityLog, MAX_PROGRESS_MESSAGE, latest_public_line, redact
 from .media import MAX_GENERATED_IMAGE_BYTES, image_extension, image_mime
-from .model_registry import model_catalog, read_model_registry
+from .model_registry import (
+    account_model_catalog, fetch_chatgpt_model_registry, model_catalog, read_model_registry,
+)
 from .usage_estimator import MAX_TOKEN_COUNT, estimate_usage, supports_fast
 from .recovery import connection_snapshot, connection_text
 
@@ -636,6 +638,7 @@ class Runtime:
         self.usage_buffer = {}
         self.event_flush_handle = None
         self.persistence_task = None
+        self.account_model_refresh_lock = asyncio.Lock()
 
     def _visible_room_history_block(self, run):
         try:
@@ -1144,15 +1147,32 @@ class Runtime:
 
     def models(self, device_id):
         peer = self.peers.get(device_id)
-        if not peer or not peer.ready or not peer.models:
-            return []
+        provider_models = peer.models if peer and peer.ready and peer.models else []
+        saved = self.store.get_model_catalog() if self.store is not None else None
+        if saved:
+            catalog = account_model_catalog(saved["models"], provider_models)
+        else:
+            catalog = model_catalog(provider_models)
         values = []
-        for item in model_catalog(peer.models):
+        for item in catalog:
             model = item.get("model") or item.get("id")
             multiplier = estimate_usage(model, 0, 0, 0, "fast").get("multiplier")
             values.append({**item, "supportsFast": supports_fast(model),
                            "fastUsageMultiplier": float(multiplier) if multiplier else None})
         return values
+
+    async def refresh_account_models(self, device_id):
+        """Refresh and persist the signed-in ChatGPT account catalog as one transaction."""
+        if self.store is None or self.auth is None:
+            raise RuntimeError("ChatGPT model refresh is unavailable.")
+        async with self.account_model_refresh_lock:
+            tokens = await self.auth.tokens(force=True)
+            try:
+                models = await fetch_chatgpt_model_registry(tokens.get("accessToken"))
+                saved = self.store.save_model_catalog(models)
+            finally:
+                tokens.clear()
+        return {"models": self.models(device_id), "fetched_at": saved["fetched_at"]}
 
     async def refresh_models(self, device_id):
         """CODEX: Refresh model availability without reconnecting workers or changing defaults."""
@@ -1191,10 +1211,9 @@ class Runtime:
     def validate_model(self, device_id, model, effort):
         models = self.models(device_id)
         if not models:
-            raise ValueError("Your local worker is offline or still starting.")
+            raise ValueError("No model catalog is available. Refresh models after signing in to ChatGPT.")
         selected = next((item for item in models if item.get("id") == model or item.get("model") == model), None)
         if not model:
-            # CODEX: Official-but-unadvertised additions require explicit selection, never an implicit default.
             verified = [item for item in models if item.get("availabilityVerified") is True]
             selected = next((item for item in verified if item.get("isDefault")),
                             verified[0] if verified else None)

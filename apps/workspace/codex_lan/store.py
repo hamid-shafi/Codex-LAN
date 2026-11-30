@@ -194,6 +194,11 @@ class Store(CompanionStoreMixin):
                 );
                 CREATE INDEX IF NOT EXISTS client_pairing_expiry
                     ON client_pairings(expires_at);
+                CREATE TABLE IF NOT EXISTS model_catalog (
+                    id INTEGER PRIMARY KEY CHECK(id = 1),
+                    payload TEXT NOT NULL,
+                    fetched_at REAL NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS login_attempts (
                     id TEXT PRIMARY KEY,
                     source TEXT NOT NULL,
@@ -2001,6 +2006,52 @@ class Store(CompanionStoreMixin):
 
     def delete_room(self, device_id: str, room_id: str) -> bool:
         return self.delete_room_with_cleanup(device_id, room_id)["deleted"]
+
+    def save_model_catalog(self, models: list[dict[str, str]], fetched_at: float | None = None) -> dict[str, Any]:
+        """Atomically replace the minimized ChatGPT model catalog."""
+        if not isinstance(models, list) or not models or len(models) > 200:
+            raise ValueError("Invalid model catalog")
+        clean, seen = [], set()
+        for item in models:
+            slug = item.get("slug") if isinstance(item, dict) else None
+            name = item.get("display_name") if isinstance(item, dict) else None
+            if (not isinstance(slug, str) or not slug or len(slug) > 200
+                    or not isinstance(name, str) or not name or len(name) > 200
+                    or slug in seen):
+                raise ValueError("Invalid model catalog")
+            seen.add(slug)
+            clean.append({"slug": slug, "display_name": name})
+        stamp = time.time() if fetched_at is None else float(fetched_at)
+        payload = json.dumps(clean, ensure_ascii=True, separators=(",", ":"))
+        with self._lock, self.db:
+            self.db.execute(
+                "INSERT INTO model_catalog(id,payload,fetched_at) VALUES(1,?,?) "
+                "ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,fetched_at=excluded.fetched_at",
+                (payload, stamp),
+            )
+        return {"models": clean, "fetched_at": stamp}
+
+    def get_model_catalog(self) -> dict[str, Any] | None:
+        """Return a validated persisted catalog, ignoring corrupt legacy data safely."""
+        with self._lock:
+            row = self.db.execute("SELECT payload,fetched_at FROM model_catalog WHERE id=1").fetchone()
+        if not row:
+            return None
+        try:
+            models = json.loads(row["payload"])
+            if not isinstance(models, list) or not models or len(models) > 200:
+                return None
+            for item in models:
+                if (not isinstance(item, dict) or set(item) != {"slug", "display_name"}
+                        or not isinstance(item["slug"], str) or not item["slug"]
+                        or len(item["slug"]) > 200 or not isinstance(item["display_name"], str)
+                        or not item["display_name"] or len(item["display_name"]) > 200):
+                    return None
+            if len({item["slug"] for item in models}) != len(models):
+                return None
+            return {"models": models, "fetched_at": float(row["fetched_at"])}
+        except (KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
 
     def close(self) -> None:
         with self._runtime_lock:

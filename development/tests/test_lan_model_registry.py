@@ -1,4 +1,4 @@
-"""CODEX: Provider-authoritative discovery and bounded, explicitly selected GPT-6 additions."""
+"""Account-authoritative discovery with local Codex capability metadata."""
 
 import asyncio
 from copy import deepcopy
@@ -11,7 +11,8 @@ from unittest.mock import AsyncMock, patch
 
 import test_lan_server as fixture
 from codex_lan.model_registry import (
-    MAX_MODEL_PAGES, MAX_MODELS, MODELS_URL, ModelRegistryError, model_catalog, read_model_registry,
+    MAX_MODEL_PAGES, MAX_MODELS, ModelRegistryError, account_model_catalog,
+    model_catalog, parse_chatgpt_model_registry, read_model_registry,
 )
 from codex_lan.runtime import Peer, Runtime
 from codex_lan.worker import CodexAppServer, WorkerError
@@ -67,23 +68,22 @@ class ModelRegistryTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ModelRegistryError):
             await read_model_registry(request)
 
-    def test_documented_catalog_is_exact_and_marks_entitlement_unverified(self):
-        models = model_catalog([])
-        self.assertEqual([item["model"] for item in models],
-                         ["gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"])
-        for item in models:
-            self.assertFalse(item["isDefault"])
-            self.assertFalse(item["availabilityVerified"])
-            self.assertEqual(item["catalogSource"], "official")
-            self.assertEqual(item["catalogSourceUrl"], MODELS_URL)
-            efforts = [option["reasoningEffort"] for option in item["supportedReasoningEfforts"]]
-            expected = ["low", "medium", "high", "xhigh", "max"]
-            if item["model"] != "gpt-6-luna":
-                expected.append("ultra")
-            self.assertEqual(efforts, expected)
-            self.assertIn(item["defaultReasoningEffort"], efforts)
-        models[0]["supportedReasoningEfforts"].clear()
-        self.assertEqual(len(model_catalog([])[0]["supportedReasoningEfforts"]), 6)
+    def test_chatgpt_catalog_filters_visibility_deduplicates_and_preserves_order(self):
+        result = parse_chatgpt_model_registry({"models": [
+            {"slug": "second", "display_name": "Second", "visibility": "list", "secret": "drop"},
+            {"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
+            {"slug": "first", "display_name": "First", "visibility": "list"},
+            {"slug": "second", "display_name": "Duplicate", "visibility": "list"},
+        ]})
+        self.assertEqual(result, [{"slug": "second", "display_name": "Second"},
+                                  {"slug": "first", "display_name": "First"}])
+
+    def test_chatgpt_catalog_rejects_empty_or_malformed_visible_models(self):
+        for payload in (None, {}, {"models": None}, {"models": []},
+                        {"models": [{"slug": "x", "visibility": "list"}]},
+                        {"models": [{"slug": "", "display_name": "X", "visibility": "list"}]}):
+            with self.subTest(payload=payload), self.assertRaises(ModelRegistryError):
+                parse_chatgpt_model_registry(payload)
 
     def test_provider_default_alias_efforts_and_order_take_precedence(self):
         provider = [{"id": "preferred", "model": "gpt-6.1-sol", "isDefault": True,
@@ -92,18 +92,21 @@ class ModelRegistryTests(unittest.IsolatedAsyncioTestCase):
                      "serviceTiers": [{"id": "priority", "name": "Fast"}]},
                     {"id": "legacy", "model": "gpt-5.5"}]
         before = deepcopy(provider)
-        models = model_catalog(provider)
-        self.assertEqual([item["id"] for item in models[:2]], ["preferred", "legacy"])
-        self.assertEqual(sum(item["model"] == "gpt-6.1-sol" for item in models), 1)
-        self.assertEqual(models[0], {**before[0], "availabilityVerified": True,
-                                    "catalogSource": "provider"})
+        models = account_model_catalog([
+            {"slug": "gpt-6.1-sol", "display_name": "ChatGPT Sol"},
+            {"slug": "new-account-model", "display_name": "New model"},
+        ], provider)
+        self.assertEqual([item["id"] for item in models], ["preferred", "new-account-model"])
+        self.assertEqual(models[0]["displayName"], "ChatGPT Sol")
+        self.assertTrue(models[0]["availabilityVerified"])
+        self.assertEqual(models[0]["catalogSource"], "chatgpt")
+        self.assertTrue(models[1]["availabilityVerified"])
         self.assertEqual(provider, before)
 
-    def test_hidden_official_models_are_excluded_not_reintroduced_as_fallbacks(self):
-        models = model_catalog([{"id": "hidden-sol", "model": "gpt-6.1-sol", "hidden": True},
-                                {"id": "gpt-6-luna", "hidden": True}])
-        self.assertNotIn("gpt-6.1-sol", [item["model"] for item in models])
-        self.assertNotIn("gpt-6-luna", [item["model"] for item in models])
+    def test_provider_catalog_has_no_client_invented_models(self):
+        self.assertEqual(model_catalog([]), [])
+        models = model_catalog([{"id": "visible"}, {"id": "hidden", "hidden": True}])
+        self.assertEqual([item["id"] for item in models], ["visible"])
 
 
 class RuntimeModelTests(unittest.IsolatedAsyncioTestCase):
@@ -129,6 +132,29 @@ class RuntimeModelTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.validate_model("device", "gpt-6.1-sol", "ultra")
         await self.runtime.refresh_models("device")
         self.assertEqual(self.peer.call.await_count, 1)
+
+    async def test_account_refresh_persists_minimal_catalog_and_clears_token_copy(self):
+        class CatalogStore:
+            catalog = None
+            def get_model_catalog(self):
+                return self.catalog
+            def save_model_catalog(self, models):
+                self.catalog = {"models": models, "fetched_at": 42.0}
+                return self.catalog
+        access = "-".join(("test", "access", "value"))
+        tokens = {"accessToken": access, "chatgptAccountId": "test-account"}
+        runtime = Runtime(CatalogStore(), SimpleNamespace(tokens=AsyncMock(return_value=tokens)))
+        runtime.peers["device"] = self.peer
+        catalog = [{"slug": "astra", "display_name": "Current Astra"},
+                   {"slug": "future", "display_name": "Future"}]
+        with patch("codex_lan.runtime.fetch_chatgpt_model_registry", AsyncMock(return_value=catalog)) as fetch:
+            result = await runtime.refresh_account_models("device")
+        fetch.assert_awaited_once_with(access)
+        self.assertEqual(tokens, {})
+        self.assertEqual(result["fetched_at"], 42.0)
+        self.assertEqual([item["id"] for item in result["models"]], ["astra", "future"])
+        self.assertTrue(result["models"][0]["availabilityVerified"])
+        self.assertTrue(result["models"][1]["availabilityVerified"])
 
     async def test_failed_refresh_preserves_previous_catalog_without_logging_provider_detail(self):
         previous = deepcopy(self.peer.models)
@@ -171,20 +197,14 @@ class RuntimeModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.runtime.refresh_models("device"), [])
         self.assertEqual(self.runtime.models("device"), [])
         self.assertEqual(await self.runtime.refresh_models("missing"), [])
-        with self.assertRaisesRegex(ValueError, "offline"):
+        with self.assertRaisesRegex(ValueError, "catalog"):
             self.runtime.validate_model("device", "gpt-6.1-sol", "high")
 
-    def test_only_bounded_documented_models_can_be_selected_explicitly(self):
-        self.assertEqual(self.runtime.validate_model("device", "gpt-6.1-sol", "ultra"),
-                         ("gpt-6.1-sol", "ultra"))
-        self.assertEqual(self.runtime.validate_model("device", "gpt-6-sol", "max"),
-                         ("gpt-6-sol", "max"))
-        self.assertEqual(self.runtime.validate_model("device", "gpt-6-luna", ""),
-                         ("gpt-6-luna", "medium"))
-        for model, effort in (("gpt-6-luna", "ultra"), ("gpt-6.1-sol", "none"),
-                              ("gpt-6-terra", "high"), ("gpt-6.1-sol-extra", "low")):
-            with self.subTest(model=model, effort=effort), self.assertRaises(ValueError):
-                self.runtime.validate_model("device", model, effort)
+    def test_only_provider_or_persisted_models_can_be_selected(self):
+        self.assertEqual(self.runtime.validate_model("device", "astra", "medium"),
+                         ("astra", "medium"))
+        with self.assertRaises(ValueError):
+            self.runtime.validate_model("device", "client-invented-model", "low")
         self.peer.models = []
         self.assertEqual(self.runtime.models("device"), [])
         with self.assertRaises(ValueError):
@@ -225,31 +245,12 @@ class ModelApiTests(unittest.IsolatedAsyncioTestCase):
     submit_run = fixture.LanServerTests.submit_run
     ready_run = fixture.LanServerTests.ready_run
 
-    async def test_manual_family_selection_reaches_fake_worker_with_requested_effort(self):
-        worker = await self.worker(self.a, "manual-gpt6")
-        existing = await self.room(self.a, model="astra", effort="low")
-        room = await self.room(self.a, model="gpt-6-astra", effort="max", speed="fast")
-        models = (await self.request("GET", "/api/models", self.a))["models"]
-        for model in ("gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"):
-            metadata = next(item for item in models if item["model"] == model)
-            self.assertFalse(metadata["availabilityVerified"])
-            room = await self.request("PATCH", f"/api/rooms/{room['id']}", self.a,
-                                      json={"model": model, "effort": "max", "speed": "fast"})
-            created = await self.ready_run(self.a, worker, room, request_id=model)
-            params = [call["params"] for call in worker.calls if call["method"] == "turn/start"][-1]
-            self.assertEqual(params["model"], model)
-            self.assertEqual(params["effort"], "max")
-            self.assertEqual(params["serviceTierForTurn"], "fast")
-            await worker.complete()
-            await self.until(lambda: created["run"]["id"] not in self.service.runtime.runs)
-        saved = self.service.store.get_room(self.a["device"]["id"], existing["id"])
-        self.assertEqual((saved["model"], saved["effort"]), ("astra", "low"))
-        calls_before = len([call for call in worker.calls if call["method"] == "turn/start"])
-        for model, effort in (("gpt-6-luna", "ultra"), ("gpt-6-terra", "high")):
-            invalid = await self.room(self.a, model=model, effort=effort)
-            await self.request("POST", f"/api/rooms/{invalid['id']}/runs", self.a, expected=400,
-                               json={"text": "Do not send this invalid configuration", "request_id": "invalid-" + model})
-        self.assertEqual(len([call for call in worker.calls if call["method"] == "turn/start"]), calls_before)
+    async def test_refresh_endpoint_returns_runtime_catalog(self):
+        expected = {"models": [{"id": "account-model"}], "fetched_at": 42.0}
+        self.service.runtime.refresh_account_models = AsyncMock(return_value=expected)
+        result = await self.request("POST", "/api/models/refresh", self.a, json={})
+        self.assertEqual(result, expected)
+        self.service.runtime.refresh_account_models.assert_awaited_once_with(self.a["device"]["id"])
 
 
 if __name__ == "__main__":

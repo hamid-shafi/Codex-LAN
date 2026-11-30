@@ -9,7 +9,7 @@ const state = {
   selected: null, roomStates: new Map(), view: "chat", selectionVersion: 0, focusRevision: 0,
   eventTimer: null, roomTimer: null, sessionTimer: null, adminTimer: null,
   toastTimer: null, toastReturnFocus: null, lastEnter: null, dialog: null, roomCreating: false, follow: true, authExpired: false, themeExplicit: false, sidebarCollapsed: false,
-  selectionRefreshPending: false,
+  selectionRefreshPending: false, modelRefreshing: false,
   adminSnapshot: null, adminDeviceId: "", adminPanel: "", routeApplying: false, routeReady: false,
   serverRequestId: 0, serverSuccessId: 0, serverFailureId: 0, serverFailureTimer: null, serverResumeTimer: null, serverResumeUntil: 0, serverBrowserOffline: false,
 };
@@ -76,14 +76,8 @@ function modelGroup(model) {
   return major ? `GPT-${major}` : "Other models";
 }
 function orderedModels(models) {
-  // CODEX: Sort only the presentation; provider defaults and saved room selections remain authoritative.
-  const families = { astra: 0, sol: 1, terra: 2, luna: 3 };
-  const keyed = models.map((model, index) => {
-    const match = /^gpt-(\d+)(?:\.(\d+))?(?:-([a-z]+))?/i.exec(modelCode(model));
-    return { model, index, major: match ? Number(match[1]) : -1, minor: Number(match?.[2] || 0), family: families[match?.[3]?.toLowerCase()] ?? 4 };
-  });
-  keyed.sort((a, b) => b.major - a.major || (a.major >= 6 ? a.family - b.family || b.minor - a.minor : b.minor - a.minor || a.family - b.family) || a.index - b.index);
-  return keyed.map(({ model }) => model);
+  // ChatGPT returns a curated order; preserving it avoids stale client-side assumptions.
+  return [...models];
 }
 function matchingModel(value) { return state.models.find((model) => model.id === value || model.model === value); }
 function effortCode(effort) { return typeof effort === "string" ? effort : effort?.reasoningEffort || effort?.effort || ""; }
@@ -1389,6 +1383,29 @@ async function refreshModels() {
     renderModelControls(); updateComposer();
   } catch (error) {
     if (state.workerOnline && error.status !== 401) $("composer-hint").textContent = error.message;
+  }
+}
+
+async function refreshAccountModels() {
+  if (state.modelRefreshing) return;
+  state.modelRefreshing = true;
+  const button = $("refresh-models-button");
+  button.disabled = true;
+  button.classList.add("refreshing");
+  button.setAttribute("aria-busy", "true");
+  try {
+    const result = await api("/api/models/refresh", { method: "POST" });
+    state.models = result.models || [];
+    renderModelControls();
+    toast(`${state.models.length} ChatGPT models refreshed`);
+  } catch (error) {
+    toast(error.message || "Could not refresh ChatGPT models");
+  } finally {
+    state.modelRefreshing = false;
+    button.disabled = !state.me;
+    button.classList.remove("refreshing");
+    button.removeAttribute("aria-busy");
+    updateComposer();
   }
 }
 
@@ -3426,6 +3443,7 @@ function updateComposerDraftState() {
 
 function updateComposer() {
   const doubleEnter = syncEnterPreference();
+  $("refresh-models-button").disabled = !state.me || state.modelRefreshing;
   const room = selectedRoom();
   const editable = writableRoom(room) && state.view === "chat";
   const archived = !!room?.read_only && state.view === "chat";
@@ -4702,6 +4720,7 @@ function bindEvents() {
   $("load-older").addEventListener("click", loadOlder);
   $("reply-clear").addEventListener("click", () => { const cache = roomState(); cache.reply = null; touchComposer(cache); renderReply(); updateComposer(); $("message-input").focus({ preventScroll: true }); });
   $("model-select").addEventListener("change", () => saveModelSettings(true));
+  $("refresh-models-button").addEventListener("click", refreshAccountModels);
   $("effort-select").addEventListener("change", () => saveModelSettings(false));
   $("speed-select").addEventListener("change", () => saveModelSettings(false));
   $("tool-read-only").addEventListener("change", saveToolReadOnly);

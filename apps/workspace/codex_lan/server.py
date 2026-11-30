@@ -562,7 +562,12 @@ class Service:
                                   "runs": snapshots, "event_cursor": cursor, "has_more": len(values) == 50})
 
     async def models(self, request):
-        return web.json_response({"models": await self.runtime.refresh_models(request[DEVICE]["id"])})
+        saved = self.store.get_model_catalog()
+        return web.json_response({"models": self.runtime.models(request[DEVICE]["id"]),
+                                  "fetched_at": saved["fetched_at"] if saved else None})
+
+    async def refresh_models(self, request):
+        return web.json_response(await self.runtime.refresh_account_models(request[DEVICE]["id"]))
 
     async def runs(self, request):
         device_id, room_id = request[DEVICE]["id"], request.match_info["room"]
@@ -1138,6 +1143,7 @@ def create_app(data_dir, auth=None, *, batch_events=False):
         web.patch("/api/rooms/{room}/companions/{companion}", service.companion),
         web.delete("/api/rooms/{room}/companions/{companion}", service.companion),
         web.get("/api/rooms/{room}/messages", service.messages), web.get("/api/models", service.models),
+        web.post("/api/models/refresh", service.refresh_models),
         web.post("/api/rooms/{room}/runs", service.runs), web.post("/api/runs/{run}/stop", service.stop),
         web.post("/api/rooms/{room}/steer", service.steer),
         web.get("/api/rooms/{room}/events", service.events), web.post("/api/attachments", service.upload),
