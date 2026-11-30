@@ -22,7 +22,8 @@ from pathlib import Path
 from .activity import ActivityLog, MAX_PROGRESS_MESSAGE, latest_public_line, redact
 from .media import MAX_GENERATED_IMAGE_BYTES, image_extension, image_mime
 from .model_registry import (
-    account_model_catalog, fetch_chatgpt_model_registry, model_catalog, read_model_registry,
+    ModelRegistryError, account_model_catalog, fetch_chatgpt_model_registry, model_catalog,
+    read_model_registry, supports_direct_model_catalog,
 )
 from .usage_estimator import MAX_TOKEN_COUNT, estimate_usage, supports_fast
 from .recovery import connection_snapshot, connection_text
@@ -1168,7 +1169,34 @@ class Runtime:
         async with self.account_model_refresh_lock:
             tokens = await self.auth.tokens(force=True)
             try:
-                models = await fetch_chatgpt_model_registry(tokens.get("accessToken"))
+                access_token = tokens.get("accessToken")
+                if supports_direct_model_catalog(access_token):
+                    models = await fetch_chatgpt_model_registry(access_token)
+                else:
+                    peer = self.peers.get(device_id)
+                    if not peer or not peer.ready:
+                        raise ModelRegistryError(
+                            "Connect this device before refreshing models from its ChatGPT session."
+                        )
+                    provider_models = await asyncio.wait_for(
+                        read_model_registry(peer.call, timeout=MODEL_REFRESH_TIMEOUT_SECONDS),
+                        timeout=MODEL_REFRESH_TIMEOUT_SECONDS,
+                    )
+                    if self.peers.get(device_id) is not peer or not peer.ready:
+                        raise ModelRegistryError("The connector changed during model refresh.")
+                    peer.models = provider_models
+                    models, seen = [], set()
+                    for item in provider_models:
+                        slug = item.get("model") or item["id"]
+                        if item.get("hidden") is True or slug in seen:
+                            continue
+                        seen.add(slug)
+                        models.append({
+                            "slug": slug,
+                            "display_name": item.get("displayName") or item.get("name") or slug,
+                        })
+                    if not models:
+                        raise ModelRegistryError("ChatGPT returned no selectable models.")
                 saved = self.store.save_model_catalog(models)
             finally:
                 tokens.clear()

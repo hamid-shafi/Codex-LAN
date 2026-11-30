@@ -1,6 +1,8 @@
 """Account-authoritative discovery with local Codex capability metadata."""
 
 import asyncio
+import base64
+import json
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +14,7 @@ from unittest.mock import AsyncMock, patch
 import test_lan_server as fixture
 from codex_lan.model_registry import (
     MAX_MODEL_PAGES, MAX_MODELS, ModelRegistryError, account_model_catalog,
-    model_catalog, parse_chatgpt_model_registry, read_model_registry,
+    model_catalog, parse_chatgpt_model_registry, read_model_registry, supports_direct_model_catalog,
 )
 from codex_lan.runtime import Peer, Runtime
 from codex_lan.worker import CodexAppServer, WorkerError
@@ -85,6 +87,16 @@ class ModelRegistryTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(payload=payload), self.assertRaises(ModelRegistryError):
                 parse_chatgpt_model_registry(payload)
 
+    def test_direct_catalog_requires_the_documented_audience_and_scope(self):
+        def token(claims):
+            payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"x.{payload}.x"
+        self.assertTrue(supports_direct_model_catalog(token({
+            "aud": "https://api.openai.com/v1", "scope": "openid chatgpt.tokens.use.direct",
+        })))
+        self.assertFalse(supports_direct_model_catalog(token({"aud": "other", "scope": "openid"})))
+        self.assertFalse(supports_direct_model_catalog("not-a-token"))
+
     def test_provider_default_alias_efforts_and_order_take_precedence(self):
         provider = [{"id": "preferred", "model": "gpt-6.1-sol", "isDefault": True,
                      "defaultReasoningEffort": "low", "displayName": "Account Sol",
@@ -147,7 +159,8 @@ class RuntimeModelTests(unittest.IsolatedAsyncioTestCase):
         runtime.peers["device"] = self.peer
         catalog = [{"slug": "astra", "display_name": "Current Astra"},
                    {"slug": "future", "display_name": "Future"}]
-        with patch("codex_lan.runtime.fetch_chatgpt_model_registry", AsyncMock(return_value=catalog)) as fetch:
+        with patch("codex_lan.runtime.supports_direct_model_catalog", return_value=True), \
+                patch("codex_lan.runtime.fetch_chatgpt_model_registry", AsyncMock(return_value=catalog)) as fetch:
             result = await runtime.refresh_account_models("device")
         fetch.assert_awaited_once_with(access)
         self.assertEqual(tokens, {})
@@ -155,6 +168,29 @@ class RuntimeModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([item["id"] for item in result["models"]], ["astra", "future"])
         self.assertTrue(result["models"][0]["availabilityVerified"])
         self.assertTrue(result["models"][1]["availabilityVerified"])
+
+    async def test_native_codex_session_refreshes_through_live_model_registry(self):
+        class CatalogStore:
+            catalog = None
+            def get_model_catalog(self):
+                return self.catalog
+            def save_model_catalog(self, models):
+                self.catalog = {"models": models, "fetched_at": 9.0}
+                return self.catalog
+        tokens = {"accessToken": "-".join(("native", "test", "session"))}
+        runtime = Runtime(CatalogStore(), SimpleNamespace(tokens=AsyncMock(return_value=tokens)))
+        peer = Peer("device", SimpleNamespace(closed=False), ready=True, models=[])
+        peer.call = AsyncMock(return_value={"data": [
+            {"id": "alias", "model": "current", "displayName": "Current", "isDefault": True},
+            {"id": "hidden", "hidden": True},
+        ]})
+        runtime.peers["device"] = peer
+        result = await runtime.refresh_account_models("device")
+        self.assertEqual(tokens, {})
+        self.assertEqual(result["models"][0]["model"], "current")
+        self.assertEqual(runtime.store.catalog["models"],
+                         [{"slug": "current", "display_name": "Current"}])
+        peer.call.assert_awaited_once()
 
     async def test_failed_refresh_preserves_previous_catalog_without_logging_provider_detail(self):
         previous = deepcopy(self.peer.models)

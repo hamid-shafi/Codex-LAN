@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import base64
+import binascii
 
 import aiohttp
 
@@ -50,6 +52,19 @@ def account_model_catalog(account_models, provider_models):
 
 class ModelRegistryError(ValueError):
     """CODEX: Reject incomplete or malformed catalogs without replacing known-good data."""
+
+
+def supports_direct_model_catalog(access_token):
+    """Detect SIWC tokens without treating unverified JWT claims as authorization."""
+    try:
+        payload = access_token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        audience = claims.get("aud")
+        audiences = audience if isinstance(audience, list) else [audience]
+        scopes = str(claims.get("scope") or "").split()
+        return "https://api.openai.com/v1" in audiences and "chatgpt.tokens.use.direct" in scopes
+    except (AttributeError, IndexError, TypeError, ValueError, json.JSONDecodeError, binascii.Error):
+        return False
 
 
 def parse_chatgpt_model_registry(payload):
