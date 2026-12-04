@@ -95,6 +95,17 @@ class LanReconnectBrowserTests(unittest.IsolatedAsyncioTestCase):
         await expect(page.locator("#connection-text")).to_have_text("Worker ready")
         self.assertFalse(self.errors, self.errors)
 
+    async def test_initial_model_wait_is_not_reported_as_a_network_retry(self):
+        await self.install_connection()
+        self.connection.update(state="connecting", attempt=0, retry_in_seconds=0)
+        self.run["retrying"] = False
+        await self.page.evaluate("() => scheduleEvents(0)")
+        article = self.page.locator('.message[data-key="run:reconnect-browser"]')
+        await expect(article.locator(".run-connection")).to_be_hidden()
+        await expect(self.page.locator("#connection-text")).to_have_text("Worker ready")
+        await expect(article.locator(".activity-current-label")).to_have_text("Run Python tests")
+        self.assertFalse(self.errors, self.errors)
+
     async def test_browser_offline_and_legacy_retry_do_not_claim_current_work(self):
         await self.install_connection()
         page = self.page

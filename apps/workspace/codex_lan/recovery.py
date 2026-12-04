@@ -62,4 +62,5 @@ def connection_text(connection):
     saved = connection.get("preferred_mode") in {None, connection.get("mode")}
     if state == "reconnecting" and saved:
         return "Retrying the saved connection via " + route
-    return ("Trying another network route via " if state == "reconnecting" else "Connecting via ") + route
+    return ("Trying another network route via " + route if state == "reconnecting"
+            else "Waiting for model")

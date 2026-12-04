@@ -2088,7 +2088,7 @@ class Runtime:
                     self._flush_response_deltas(candidate, force_status=True)
                     candidate.connection = connection
                     self.emit(candidate, "status", {"text": connection_text(connection), "connection": connection,
-                                                     "retrying": connection["state"] != "connected"})
+                                                     "retrying": connection["state"] in {"reconnecting", "switching", "resuming"}})
             return
         thread_id = params.get("threadId")
         live = self.by_thread.get((peer.device_id, thread_id))

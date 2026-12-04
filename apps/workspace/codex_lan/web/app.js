@@ -473,10 +473,10 @@ function pruneRoomStates(limit = 12) {
     state.roomStates.delete(id);
   }
 }
-function waitingConnection(connection) { return connection && ["connecting", "reconnecting", "switching", "resuming"].includes(connection.state) ? connection : null; }
+function waitingConnection(connection) { return connection && ["reconnecting", "switching", "resuming"].includes(connection.state) ? connection : null; }
 function runConnection(run) {
   if (!activeRun(run) || run.status === "stopping") return null;
-  if (run.connection?.state === "connected") return null;
+  if (["connecting", "connected"].includes(run.connection?.state)) return null;
   return waitingConnection(run.connection) || (run.retrying === true ? { state: "reconnecting", message: "Waiting for the model service to reconnect." } : null);
 }
 function roomConnection(room) {
@@ -489,7 +489,7 @@ function connectionLabel(connection, compact = false) {
   const saved = !connection.preferred_mode || connection.preferred_mode === connection.mode;
   const title = connection.state === "resuming" ? "Restoring response"
     : connection.state === "switching" || (connection.state === "reconnecting" && !saved) ? "Trying another network route"
-    : connection.state === "reconnecting" ? "Retrying saved connection" : "Connecting";
+    : connection.state === "reconnecting" ? "Retrying saved connection" : "Waiting for model";
   const mode = connection.mode === "proxy" ? (compact ? "Proxy" : "SOCKS5 proxy") : connection.mode === "direct" ? "Direct" : "";
   return [title, mode].filter(Boolean).join(" · ");
 }
