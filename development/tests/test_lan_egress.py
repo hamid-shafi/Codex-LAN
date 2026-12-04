@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import socket
 import tempfile
 import unittest
 from unittest import mock
@@ -87,6 +88,27 @@ class AdaptiveProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proxy.snapshot()["mode"], "direct")
         self.assertEqual(proxy.snapshot()["switches"], 0)
         self.assertEqual(proxy.snapshot()["state"], "reconnecting")
+
+    async def test_provider_tunnel_uses_short_tcp_keepalive(self):
+        async def hold(_reader, writer):
+            try:
+                await asyncio.sleep(0.5)
+            finally:
+                writer.close()
+
+        port = await self.listen(hold)
+
+        async def open_connection(_host, _port):
+            return await asyncio.open_connection("127.0.0.1", port)
+
+        proxy = await self.proxy(proxy_url="", open_connection=open_connection)
+        _reader, writer, _mode, _generation, tracked = await proxy._open_target("chatgpt.com", 443)
+        self.streams.append(writer)
+        self.assertTrue(tracked)
+        connection = writer.get_extra_info("socket")
+        self.assertEqual(connection.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            self.assertEqual(connection.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE), 20)
 
     async def test_private_proxy_environment_keeps_existing_route_preferences(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import ipaddress
 import os
+import socket
 import sqlite3
 import threading
 import time
@@ -23,6 +24,25 @@ PROBE_URL = "https://chatgpt.com/backend-api/codex/responses"
 BYPASS_HOSTS = "localhost,127.0.0.1,::1,.localhost,.local,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fc00::/7,fe80::/10"
 FAILURES_BEFORE_SWITCH = 2
 MAX_RETRY_DELAY = 30.0
+KEEPALIVE_IDLE_SECONDS = 20
+KEEPALIVE_INTERVAL_SECONDS = 10
+
+
+def _keep_idle_tunnel_alive(writer):
+    """Keep a quiet model stream alive while the provider prepares its first token."""
+    connection = writer.get_extra_info("socket")
+    if connection is None:
+        return
+    try:
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for option, value in (("TCP_KEEPIDLE", KEEPALIVE_IDLE_SECONDS),
+                              ("TCP_KEEPINTVL", KEEPALIVE_INTERVAL_SECONDS),
+                              ("TCP_KEEPCNT", 3)):
+            if hasattr(socket, option):
+                connection.setsockopt(socket.IPPROTO_TCP, getattr(socket, option), value)
+    except OSError:
+        # Some platforms expose a socket but do not allow tuning its keepalive.
+        pass
 
 
 class EgressError(OSError):
@@ -366,6 +386,7 @@ class AdaptiveProxy:
             streams = await asyncio.wait_for(open_route(), self._connect_timeout)
         except (OSError, asyncio.TimeoutError, asyncio.IncompleteReadError, UnicodeError):
             raise EgressError("The connection route is temporarily unavailable", None if bypass else mode) from None
+        _keep_idle_tunnel_alive(streams[1])
         return (*streams, mode, generation, not bypass)
 
     def _accept(self, reader, writer):
